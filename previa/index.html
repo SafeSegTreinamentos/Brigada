@@ -150,6 +150,10 @@ th{color:var(--amber);font-size:11px;text-transform:uppercase;letter-spacing:.03
   .pill{background:#F3F4F6;border-color:#ccc;color:#111;}
 }
 
+/* ---------- barra de administrador ---------- */
+.adm-bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;background:var(--graphite-2);border:1px solid var(--line);border-left:5px solid var(--ink-dim);border-radius:10px;padding:10px 14px;margin:18px 0 0;font-size:13.5px;color:var(--ink-dim)}
+.adm-bar.on{border-left-color:var(--amber);color:var(--ink)}
+.adm-bar b{color:var(--amber)}
 /* ---------- aba EGI / PAE ---------- */
 #egiRoot .egi-topo{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
 #egiRoot .egi-status{flex-basis:100%;font-size:13px;color:var(--amber);min-height:1em}
@@ -187,6 +191,7 @@ th{color:var(--amber);font-size:11px;text-transform:uppercase;letter-spacing:.03
 <div class="hazard"></div>
 
 <main>
+  <div class="adm-bar" id="admBar"><span id="admTxt">Modo visualização · as alterações ficam só neste aparelho.</span><button class="btn-amber btn-sm" id="admBtn">Administrar (entrar)</button></div>
   <div class="tabs">
     <button class="tab-btn active" data-tab="painel">Painel</button>
     <button class="tab-btn" data-tab="setup">Estrutura</button>
@@ -536,6 +541,7 @@ th{color:var(--amber);font-size:11px;text-transform:uppercase;letter-spacing:.03
       clearTimeout(save._t);
       save._t = setTimeout(function(){ m.textContent = "\u00A0"; }, 2500);
     }catch(e){ console.error("Falha ao salvar localmente:", e); }
+    if(window.__brigadaAdmin && window.__brigadaAdmin.ativo){ window.__brigadaAdmin.salvar(state); return; }
     scheduleCloudPush();
   }
   function load(){
@@ -579,10 +585,12 @@ th{color:var(--amber);font-size:11px;text-transform:uppercase;letter-spacing:.03
   function cloudPull(manual){
     var url = getCloudUrl();
     if(!url) return;
+    if(window.__brigadaAdmin && window.__brigadaAdmin.ativo) return;
     if(manual) setCloudStatus("Carregando da nuvem...");
     fetch(url)
       .then(function(r){ return r.json(); })
       .then(function(data){
+        if(window.__brigadaAdmin && window.__brigadaAdmin.ativo) return;
         if(data && typeof data === "object" && (data.setores || data.grupos)){
           state = data;
           if(!state.validadeMeses) state.validadeMeses = 12;
@@ -2334,6 +2342,15 @@ th{color:var(--amber);font-size:11px;text-transform:uppercase;letter-spacing:.03
     renderControle();
     renderDashboard();
   }
+
+  // ponte para o modo administrador (egi/editor.js)
+  window.__brigada = {
+    get: function(){ return state; },
+    set: function(s){ state = s; if(!state.validadeMeses) state.validadeMeses = 12; if(!state.chamadas) state.chamadas = []; if(!state.grupos) state.grupos = []; if(!state.setores) state.setores = []; if(!state.coord) state.coord = {enabled:false, nome:""};
+      try{ localStorage.setItem("safeseg_brigada_v3", JSON.stringify(state)); }catch(e){} renderAll(); },
+    salvar: function(){ save(); renderAll(); },
+    uid: uid, novoTreinamentos: novoTreinamentos, novoEquipeResgate: novoEquipeResgate
+  };
 
   load();
   renderAll();

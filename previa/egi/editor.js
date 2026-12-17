@@ -14,6 +14,7 @@ import {
 
 const DOC_DADOS = ["brigada_mbrf", "egi"];
 const DOC_CHAVE = ["brigada_mbrf_priv", "chave"];
+const DOC_GESTAO = ["brigada_mbrf_priv", "gestao"];
 const FLAGS = { P: "Prof. Segurança", B: "Bombeiro Civil", A: "Resgate NR-35", C: "Resgate NR-33", Q: "Produtos químicos", I: "Comando de incidentes" };
 const TURNOS = ["1º Turno", "2º Turno", "3º Turno", "Comercial"];
 
@@ -73,7 +74,8 @@ function telaChave(msg) {
 // ---------- fluxo ----------
 async function iniciar() {
   tela(`<div class="card"><p class="hint">Conferindo o acesso…</p></div>`);
-  try { perfil = await obterMeuPerfil(); } catch (e) { perfil = null; }
+  if (!perfil) { try { perfil = await obterMeuPerfil(); } catch (e) { perfil = null; } }
+  if (perfil && perfil.role === "admin") ativarAdmin();
   if (!perfil || perfil.role !== "admin") {
     return telaEntrar(perfil ? "Este login não é de administrador. Só o administrador do Portal edita os cartões." : "Não foi possível confirmar o login.");
   }
@@ -111,6 +113,7 @@ function render() {
       <div class="actions" style="margin:0">
         <button class="btn-amber" id="egiSalvar">Salvar e atualizar os cartões</button>
         <a class="btn-ghost egi-link" id="egiVer" href="egi/#k=${esc(K)}" target="_blank" rel="noopener">Ver como no cartão</a>
+        <button class="btn-ghost btn-sm" id="egiImportar">Levar brigadistas para a Gestão</button>
         <button class="btn-ghost btn-sm" id="egiSair">Sair</button>
       </div>
       <div class="egi-status" id="egiStatus" role="status">${alterado ? "Há alterações não salvas." : ""}</div>
@@ -119,7 +122,8 @@ function render() {
     <div id="egiCorpo">${V[sub]()}</div>`);
   root.querySelectorAll("[data-sub]").forEach(b => b.onclick = () => { sub = b.dataset.sub; render(); });
   root.querySelector("#egiSalvar").onclick = salvar;
-  root.querySelector("#egiSair").onclick = async () => { if (alterado && !confirm("Sair sem salvar as alterações?")) return; await signOut(auth); D = K = perfil = null; telaEntrar(); };
+  root.querySelector("#egiImportar").onclick = importarParaGestao;
+  root.querySelector("#egiSair").onclick = async () => { if (alterado && !confirm("Sair sem salvar as alterações?")) return; sairTudo(); };
   ligar();
 }
 const marcar = () => { alterado = true; const s = document.getElementById("egiStatus"); if (s) s.textContent = "Há alterações não salvas."; };
@@ -243,11 +247,111 @@ async function salvar() {
 
 window.addEventListener("beforeunload", e => { if (alterado) { e.preventDefault(); e.returnValue = ""; } });
 
+// ---------- modo administrador da Gestão de Brigada ----------
+// Logado como admin do Portal, os dados de TODAS as abas da Gestão
+// passam a ser salvos no Firestore (acesso só do admin), iguais em
+// qualquer aparelho. Sem login, a página funciona como antes.
+const bar = document.getElementById("admBar"), barTxt = document.getElementById("admTxt"), barBtn = document.getElementById("admBtn");
+let admTimer = null, admAtivo = false;
+function barra(estado, extra) {
+  if (!bar) return;
+  if (estado === "admin") {
+    bar.classList.add("on");
+    barTxt.innerHTML = `<b>Modo administrador</b> · ${esc(perfil.email || perfil.nome || "")} · ${esc(extra || "as alterações são salvas na nuvem e aparecem em qualquer aparelho.")}`;
+    barBtn.textContent = "Sair"; barBtn.className = "btn-ghost btn-sm";
+  } else {
+    bar.classList.remove("on");
+    barTxt.textContent = extra || "Modo visualização · para editar e salvar na nuvem, entre como administrador.";
+    barBtn.textContent = "Administrar (entrar)"; barBtn.className = "btn-amber btn-sm";
+  }
+}
+async function salvarGestao(st) {
+  try {
+    await setDoc(doc(db, ...DOC_GESTAO), { dados: JSON.stringify(st), atualizadoEm: new Date().toISOString(), atualizadoPor: perfil.email || perfil.uid });
+    barra("admin", "salvo na nuvem às " + new Date().toLocaleTimeString("pt-BR") + ".");
+  } catch (e) {
+    barra("admin", /permission|insufficient/i.test(String(e && (e.code || e.message))) ? "NÃO salvou na nuvem: falta colar a regra de acesso no Firebase. Ficou salvo só neste aparelho." : "NÃO salvou na nuvem agora (internet?). Ficou salvo neste aparelho.");
+  }
+}
+async function ativarAdmin() {
+  if (admAtivo || !window.__brigada) return; admAtivo = true;
+  window.__brigadaAdmin = { ativo: true, salvar: st => { barra("admin", "salvando…"); clearTimeout(admTimer); admTimer = setTimeout(() => salvarGestao(st), 1200); } };
+  barra("admin", "carregando os dados da nuvem…");
+  try {
+    const s = await getDoc(doc(db, ...DOC_GESTAO));
+    if (s.exists() && s.data().dados) {
+      window.__brigada.set(JSON.parse(s.data().dados));
+      barra("admin", "dados da nuvem carregados (última edição " + new Date(s.data().atualizadoEm).toLocaleString("pt-BR") + ").");
+    } else {
+      // primeira vez: o que já está neste aparelho vira a base da nuvem
+      const atual = window.__brigada.get();
+      if ((atual.setores || []).length || (atual.grupos || []).length) await salvarGestao(atual);
+      else barra("admin", "a nuvem ainda está vazia. Importe a planilha na aba Estrutura ou leve os brigadistas do cartão pela aba EGI.");
+    }
+  } catch (e) {
+    barra("admin", /permission|insufficient/i.test(String(e && (e.code || e.message))) ? "falta colar a regra de acesso no Firebase; por enquanto salva só neste aparelho." : "não consegui ler a nuvem agora; salvando neste aparelho.");
+  }
+}
+async function sairTudo() {
+  if (alterado && !confirm("Sair sem salvar as alterações da EGI?")) return;
+  clearTimeout(admTimer);
+  if (window.__brigadaAdmin && admTimer) { try { await salvarGestao(window.__brigada.get()); } catch (e) {} }
+  window.__brigadaAdmin = null; admAtivo = false;
+  try { await signOut(auth); } catch (e) {}
+  D = K = perfil = null; alterado = false;
+  barra("visitante", "Você saiu. Modo visualização · para editar e salvar na nuvem, entre como administrador.");
+  telaEntrar();
+}
+async function entrarAdmin() {
+  barra("visitante", "Conferindo o acesso…");
+  try { perfil = await obterMeuPerfil(); } catch (e) { perfil = null; }
+  if (perfil && perfil.role === "admin") { await ativarAdmin(); if (jaAbriu && !D) iniciar(); }
+  else barra("visitante", perfil ? "Este login não é de administrador: só visualização." : "Não foi possível confirmar o login.");
+}
+barBtn && barBtn.addEventListener("click", () => admAtivo ? sairTudo() : entrarAdmin());
+
+// leva os brigadistas do cartão (EGI) para Setores e Brigadistas da Gestão
+const MAPA = { A: "altura", C: "confinado", Q: "quimicos", I: "sci" };
+function importarParaGestao() {
+  const G = window.__brigada; if (!G) return;
+  const st = G.get(); st.setores = st.setores || [];
+  const n = x => String(x || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
+  const ja = new Set(); st.setores.forEach(s => s.brigadistas.forEach(b => ja.add(n(b.nome))));
+  const novos = D.brig.filter(b => b[0] && !ja.has(n(b[0])));
+  if (!novos.length) { alert("Todos os brigadistas do cartão já estão na Gestão."); return; }
+  if (!confirm(`Levar ${novos.length} brigadistas do cartão para a aba Setores e Brigadistas?\n\nEles entram agrupados pelo setor do cartão, com turno e capacitações (NR-35, NR-33, químicos e comando de incidentes) marcadas como concluídas, sem data. Quem já está na Gestão com o mesmo nome não é duplicado.`)) return;
+  let setoresNovos = 0;
+  novos.forEach(b => {
+    let s = st.setores.find(x => n(x.nome) === n(b[1] || "Sem setor"));
+    if (!s) { s = { id: G.uid(), nome: b[1] || "Sem setor", grupoId: null, brigadistas: [] }; st.setores.push(s); setoresNovos++; }
+    const tr = G.novoTreinamentos(), eq = G.novoEquipeResgate();
+    if (tr.basica) tr.basica.feito = true;
+    [...(b[3] || "")].forEach(f => { const id = MAPA[f]; if (id) { if (tr[id]) tr[id].feito = true; if (id in eq) eq[id] = true; } });
+    const obs = [b[3].includes("P") ? "Profissional de Segurança" : "", b[3].includes("B") ? "Bombeiro Civil" : ""].filter(Boolean).join(", ");
+    s.brigadistas.push({ id: G.uid(), matricula: "", nome: b[0], funcao: "", turno: b[2] || "", equipe: "", supervisor: "", emailSupervisor: "",
+      status: "Ativo", industriaAgro: "", tipo: "organico", exclusiva: false, isLiderSetor: false, chefeOverrideId: null,
+      treinamentos: tr, equipeResgate: eq, observacoes: ("Importado do cartão da EGI. " + obs).trim() });
+  });
+  G.salvar();
+  const st2 = document.getElementById("egiStatus");
+  if (st2) { st2.className = "egi-status ok"; st2.textContent = `${novos.length} brigadistas levados para a Gestão (${setoresNovos} setores novos). Confira as datas dos treinamentos na aba Controle.`; }
+}
+
 // ---------- entrada ----------
 let jaAbriu = false;
 function aoAbrirAba() {
   if (jaAbriu) return; jaAbriu = true;
-  const parar = onAuthStateChanged(auth, u => { parar(); u ? iniciar() : telaEntrar(); });
+  if (perfil && perfil.role === "admin") return iniciar();
+  if (!perfil) telaEntrar();
+  else telaEntrar("Este login não é de administrador. Só o administrador do Portal edita os cartões.");
 }
 tabBtn && tabBtn.addEventListener("click", aoAbrirAba);
+// já logado neste aparelho? entra direto no modo administrador
+const pararAuth = onAuthStateChanged(auth, async u => {
+  pararAuth();
+  if (!u) return barra("visitante");
+  try { perfil = await obterMeuPerfil(); } catch (e) { perfil = null; }
+  if (perfil && perfil.role === "admin") { await ativarAdmin(); if (jaAbriu && !D) iniciar(); }
+  else { barra("visitante", "Este login não é de administrador: só visualização."); if (jaAbriu && !D) telaEntrar("Este login não é de administrador. Só o administrador do Portal edita os cartões."); }
+});
 if (location.hash === "#egi" && tabBtn) { tabBtn.click(); }
